@@ -18,11 +18,16 @@ def run_in_fixture_bundle(fixture_path, command)
   # The child is a real fastlane run, out of reach of spec_helper's stubs: without this it sends an
   # analytics event and records that it showed the notice in ~/.fastlane. See fastlane#30187.
   env["FASTLANE_OPT_OUT_USAGE"] = "1"
-  Bundler.with_unbundled_env do
-    Dir.chdir(fixture_path) do
-      install_output, status = Open3.capture2e(env, "bundle install --local")
-      raise "bundle install --local failed in #{fixture_path}:\n#{install_output}" unless status.success?
-      Open3.capture2e(env, "bundle exec #{command}").first
+  # Every fixture bundle rewrites fastlane's executables in the shared gem bin directory, which Windows refuses
+  # while another test process uses them, so test processes take turns. A fixed path on purpose: it is the lock.
+  File.open(File.join(Dir.tmpdir, "fastlane_spec_fixture_bundle.lock"), File::RDWR | File::CREAT) do |lock|
+    lock.flock(File::LOCK_EX)
+    Bundler.with_unbundled_env do
+      Dir.chdir(fixture_path) do
+        install_output, status = Open3.capture2e(env, "bundle install --local")
+        raise "bundle install --local failed in #{fixture_path}:\n#{install_output}" unless status.success?
+        Open3.capture2e(env, "bundle exec #{command}").first
+      end
     end
   end
 end
