@@ -1,0 +1,103 @@
+# Investigation only, for lacostej/fastlane: never part of a fastlane PR.
+name: Probe Windows bundle install stress
+on:
+  push:
+    branches: [probe/windows-bundle-stress]
+permissions:
+  contents: read
+env:
+  GIT_CONFIG_COUNT: "1"
+  GIT_CONFIG_KEY_0: maintenance.auto
+  GIT_CONFIG_VALUE_0: "false"
+jobs:
+  bundler-direct:
+    # 6 concurrent `bundle install --local` (3 per fixture) into the shared bundle, as run_in_fixture_bundle does, no rspec
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ruby/setup-ruby@be3c7df29b3349ec6bcfc6b4792f1cf9f5237d18 # v1.343.0
+        with:
+          ruby-version: '3.3'
+          bundler-cache: true
+      - name: 6 concurrent installs, 30 times
+        shell: bash
+        run: |
+          set +e
+          bp=$(bundle exec ruby -e 'b = Bundler.configured_bundle_path; print(b.use_system_gems? ? "" : Bundler.root.join(b.base_path).to_s)')
+          echo "BUNDLE_PATH for fixtures: ${bp:-system gems}"
+          bad=0; eacces=0
+          for i in $(seq 1 30); do
+            pids=()
+            for k in 1 2 3; do
+              for fx in GemfileWithDeps ImportFromGem; do
+                ( cd fastlane/spec/fixtures/plugins/$fx && env -u BUNDLE_GEMFILE -u RUBYOPT BUNDLE_PATH="$bp" FASTLANE_OPT_OUT_USAGE=1 bundle install --local > "$GITHUB_WORKSPACE/inst-$i-$k-$fx.log" 2>&1 ) & pids+=($!)
+              done
+            done
+            rcs=""; for p in "${pids[@]}"; do wait $p; rcs="$rcs$?"; done
+            e=$(grep -l "EACCES" inst-$i-*.log 2>/dev/null | wc -l)
+            [ "$rcs" != "000000" ] && bad=$((bad+1)); [ "$e" -gt 0 ] && eacces=$((eacces+1))
+            echo "iteration $i: exit codes $rcs; logs with EACCES: $e $(grep -ho 'Errno::EACCES[^)]*- [^ ]*' inst-$i-*.log 2>/dev/null | head -1)"
+            [ "$e" -gt 0 ] || rm -f inst-$i-*.log
+          done
+          echo "RESULT bundler-direct shard=${{ matrix.shard }}: $bad/30 iterations with a failed install, $eacces with EACCES"
+      - name: Keep the failing install logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bundler-direct-${{ matrix.shard }}
+          path: inst-*.log
+          if-no-files-found: ignore
+
+  specs:
+    # 6 concurrent rspec processes (3 of each fixture-bundle spec), master's spec_helper vs the lock
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        code: [master, lock]
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 3
+      - uses: ruby/setup-ruby@be3c7df29b3349ec6bcfc6b4792f1cf9f5237d18 # v1.343.0
+        with:
+          ruby-version: '3.3'
+          bundler-cache: true
+      - name: Use master's spec_helper
+        if: matrix.code == 'master'
+        shell: bash
+        run: git checkout HEAD~2 -- fastlane/spec/spec_helper.rb && git diff --stat HEAD -- fastlane/spec/spec_helper.rb
+      - name: 6 concurrent spec processes, 12 times
+        shell: bash
+        env:
+          RUBYOPT: -W0
+        run: |
+          set +e
+          bad=0; eacces=0
+          for i in $(seq 1 12); do
+            pids=()
+            for k in 1 2 3; do
+              bundle exec rspec fastlane/spec/plugins_specs/plugin_manager_spec.rb > pm-$i-$k.log 2>&1 & pids+=($!)
+              bundle exec rspec fastlane/spec/actions_specs/import_from_gem_spec.rb > ig-$i-$k.log 2>&1 & pids+=($!)
+            done
+            rcs=""; for p in "${pids[@]}"; do wait $p; rcs="$rcs$?"; done
+            e=$(grep -l "fastlane.bat" pm-$i-*.log ig-$i-*.log 2>/dev/null | xargs -r grep -l "EACCES" | wc -l)
+            [ "$rcs" != "000000" ] && bad=$((bad+1)); [ "$e" -gt 0 ] && eacces=$((eacces+1))
+            echo "iteration $i: exit codes $rcs; logs with fastlane.bat EACCES: $e"
+            [ "$rcs" != "000000" ] || rm -f pm-$i-*.log ig-$i-*.log
+          done
+          echo "RESULT specs code=${{ matrix.code }} shard=${{ matrix.shard }}: $bad/12 iterations failed, $eacces with fastlane.bat EACCES"
+      - name: Keep the failing spec logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: specs-${{ matrix.code }}-${{ matrix.shard }}
+          path: |
+            pm-*.log
+            ig-*.log
+          if-no-files-found: ignore
